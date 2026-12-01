@@ -142,6 +142,24 @@ def _remover(txt: str, palavras) -> str:
     return re.sub(r'\s+', ' ', txt).strip()
 
 
+def _restaurar(desc_norm: str, original: str) -> str:
+    """A interpretação usa o texto normalizado (sem acento, minúsculo), mas a
+    descrição deve ser gravada COMO A PESSOA ESCREVEU ("almoço", não
+    "almoco"). Acha no original as palavras que correspondem à descrição
+    normalizada; se não achar (ex.: o valor estava no meio), fica a normalizada."""
+    alvo = (desc_norm or '').split()
+    if not alvo:
+        return desc_norm
+    palavras = [re.sub(r'[,.;:!?]+$', '', p)
+                for p in re.findall(r'\S+', original or '')]
+    normais = [_norm(p) for p in palavras]
+    n = len(alvo)
+    for i in range(len(palavras) - n + 1):
+        if normais[i:i + n] == alvo:
+            return ' '.join(palavras[i:i + n])
+    return desc_norm
+
+
 def interpretar(mensagem: str, hoje: date = None) -> dict:
     hoje = hoje or date.today()
     txt = _norm(mensagem)
@@ -200,7 +218,7 @@ def interpretar(mensagem: str, hoje: date = None) -> dict:
     # preposição sobrando na frente ("de salario", "com uber", "pra mae")
     descricao = re.sub(
         r'^(de|do|da|dos|das|com|pra|para|pro|em|no|na)\s+', '', descricao)
-    out['descricao'] = descricao
+    out['descricao'] = _restaurar(descricao, mensagem)
     out['destino'] = destino
     out['valor'] = valor
 

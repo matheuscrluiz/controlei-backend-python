@@ -15,6 +15,7 @@ Responsabilidades:
 
 Sem IA. Tudo determinístico e auditável.
 """
+import html
 import json
 import re
 import unicodedata
@@ -23,7 +24,9 @@ from datetime import date, datetime
 import pandas as pd
 
 from ...util.controlei_telegram import (
-    enviar_telegram, responder_callback, editar_mensagem)
+    enviar_telegram, responder_callback, editar_mensagem, editar_botoes)
+from ...util.controlei_telegram_categoria import (
+    sugerir_categoria, emoji_categoria, ordenar_para_escolha)
 from ...util.controlei_telegram_parser import interpretar, TEXTO_AJUDA
 from ...util.exceptions import DAOException
 from ..base import controlei_dao_base as base
@@ -32,6 +35,7 @@ from .controlei_conta_facade import ControleiContaFacade
 from ..dao.controlei_derivados_dao import ControleiDerivadosDAO
 from .controlei_lancamento_facade import ControleiLancamentoFacade
 from .controlei_beneficio_facade import ControleiBeneficioFacade
+from .controlei_compra_facade import ControleiCompraFacade
 
 
 # ---------------------------------------------------------------- helpers
@@ -181,6 +185,136 @@ class _ContextoDAO(base.DAOBase):
         except Exception:
             return None
 
+    # ---------- etapa 1: categoria automática + edição no lugar ----------
+
+    def _linhas(self, sql, params):
+        r = self.convert_dataframe_to_dict(pd.read_sql(
+            sql=sql, con=self.get_connection(), params=params))
+        if r is None:
+            return []
+        return r if isinstance(r, list) else [r]
+
+    def categorias(self, id_usuario: int) -> list:
+        """Categorias do usuário com o tipo normalizado (despesa | receita)."""
+        return self._linhas("""
+            SELECT c.id_categoria, c.dsc_categoria,
+                   CASE WHEN lower(t.dsc_tipo_categoria) LIKE 'rec%%' THEN 'receita'
+                        ELSE 'despesa' END AS tipo
+            FROM categoria c
+            JOIN tipo_categoria t ON t.id_tipo_categoria = c.id_tipo_categoria
+            WHERE c.id_usuario = %(u)s
+            ORDER BY c.dsc_categoria
+        """, {'u': id_usuario})
+
+    def historico(self, id_usuario: int) -> list:
+        """Últimos registros com descrição (mais recente primeiro) — base da
+        categoria automática e da ordem das categorias na escolha."""
+        return self._linhas("""
+            SELECT descricao, id_categoria, natureza FROM (
+                SELECT l.descricao, l.id_categoria, l.natureza, l.criado_em AS quando
+                FROM lancamento l
+                JOIN conta co ON co.id_conta = l.id_conta
+                WHERE co.id_usuario = %(u)s AND l.natureza IN ('receita', 'despesa')
+                  AND l.descricao IS NOT NULL
+                UNION ALL
+                SELECT cp.dsc_compra, cp.id_categoria, 'despesa', cp.criada_em
+                FROM compra cp
+                JOIN cartao ca ON ca.id_cartao = cp.id_cartao
+                JOIN conta co ON co.id_conta = ca.id_conta
+                WHERE co.id_usuario = %(u)s AND cp.cancelada = false
+            ) x
+            ORDER BY quando DESC
+            LIMIT 400
+        """, {'u': id_usuario})
+
+    def criar_categoria(self, id_usuario: int, nome: str, natureza: str):
+        id_cat = self.execute_dml_command_parms("""
+            INSERT INTO categoria (id_usuario, id_tipo_categoria, dsc_categoria)
+            SELECT %(u)s, t.id_tipo_categoria, %(n)s
+            FROM tipo_categoria t
+            WHERE lower(t.dsc_tipo_categoria) LIKE %(p)s
+            ORDER BY t.id_tipo_categoria
+            LIMIT 1
+            RETURNING id_categoria
+        """, {'u': id_usuario, 'n': nome, 'p': 'rec%' if natureza == 'receita' else 'desp%'})
+        self.database_commit()
+        return id_cat
+
+    def lancamento(self, id_lancamento: int, id_usuario: int):
+        """O lançamento SÓ se for do usuário (botões levam o id no callback)."""
+        r = self._linhas("""
+            SELECT l.id_lancamento, l.id_conta, l.id_categoria, l.id_cartao,
+                   l.id_transferencia, l.natureza, l.valor, l.data, l.descricao,
+                   co.apelido, cat.dsc_categoria
+            FROM lancamento l
+            JOIN conta co ON co.id_conta = l.id_conta
+            LEFT JOIN categoria cat ON cat.id_categoria = l.id_categoria
+            WHERE l.id_lancamento = %(i)s AND co.id_usuario = %(u)s
+        """, {'i': id_lancamento, 'u': id_usuario})
+        return r[0] if r else None
+
+    def compra(self, id_compra: int, id_usuario: int):
+        """A compra SÓ se for do usuário, com a fatura da 1ª parcela e o total
+        dessa fatura (pra mostrar o impacto)."""
+        r = self._linhas("""
+            SELECT cp.id_compra, cp.id_cartao, cp.id_categoria, cp.dsc_compra,
+                   cp.valor_total, cp.data_compra, cp.num_parcelas, cp.cancelada,
+                   ca.apelido AS cartao, ca.ultimos4, ca.id_conta,
+                   cat.dsc_categoria,
+                   f.competencia,
+                   COALESCE((SELECT SUM(p2.valor_parcela) FROM parcela p2
+                             JOIN compra c2 ON c2.id_compra = p2.id_compra
+                             WHERE p2.id_fatura = f.id_fatura AND c2.cancelada = false), 0)
+                 + COALESCE((SELECT SUM(fi.valor) FROM fatura_item fi
+                             WHERE fi.id_fatura = f.id_fatura), 0) AS total_fatura
+            FROM compra cp
+            JOIN cartao ca ON ca.id_cartao = cp.id_cartao
+            JOIN conta co ON co.id_conta = ca.id_conta
+            LEFT JOIN categoria cat ON cat.id_categoria = cp.id_categoria
+            LEFT JOIN LATERAL (
+                SELECT fa.id_fatura, fa.competencia FROM parcela p
+                JOIN fatura fa ON fa.id_fatura = p.id_fatura
+                WHERE p.id_compra = cp.id_compra ORDER BY p.numero LIMIT 1
+            ) f ON true
+            WHERE cp.id_compra = %(i)s AND co.id_usuario = %(u)s
+        """, {'i': id_compra, 'u': id_usuario})
+        return r[0] if r else None
+
+    def cartoes_credito(self, id_usuario: int) -> list:
+        return self._linhas("""
+            SELECT ca.id_cartao, ca.apelido, ca.ultimos4, ca.id_conta
+            FROM cartao ca
+            JOIN conta co ON co.id_conta = ca.id_conta
+            WHERE co.id_usuario = %(u)s AND ca.funcao IN ('credito', 'multiplo')
+              AND ca.dia_fechamento IS NOT NULL
+            ORDER BY ca.apelido
+        """, {'u': id_usuario})
+
+    def categoria_no_mes(self, id_usuario: int, id_categoria: int):
+        """Quanto já foi gasto na categoria este mês (débito + crédito) e o
+        teto do orçamento, se houver."""
+        r = self._linhas("""
+            SELECT
+              COALESCE((SELECT SUM(ABS(l.valor)) FROM lancamento l
+                        JOIN conta co ON co.id_conta = l.id_conta
+                        WHERE co.id_usuario = %(u)s AND l.natureza = 'despesa'
+                          AND l.status = 'efetivado' AND l.id_categoria = %(c)s
+                          AND date_trunc('month', l.data) = date_trunc('month', CURRENT_DATE)), 0)
+            + COALESCE((SELECT SUM(cp.valor_total) FROM compra cp
+                        JOIN cartao ca ON ca.id_cartao = cp.id_cartao
+                        JOIN conta co ON co.id_conta = ca.id_conta
+                        WHERE co.id_usuario = %(u)s AND cp.cancelada = false
+                          AND cp.id_categoria = %(c)s
+                          AND date_trunc('month', cp.data_compra) = date_trunc('month', CURRENT_DATE)), 0)
+              AS gasto,
+              (SELECT o.valor_teto FROM orcamento o
+               WHERE o.id_usuario = %(u)s AND o.id_categoria = %(c)s
+                 AND (o.competencia IS NULL
+                      OR o.competencia = date_trunc('month', CURRENT_DATE)::date)
+               ORDER BY o.competencia DESC NULLS LAST LIMIT 1) AS teto
+        """, {'u': id_usuario, 'c': id_categoria})
+        return r[0] if r else None
+
 
 # ---------------------------------------------------------------- executor
 class ControleiTelegramBot:
@@ -192,6 +326,7 @@ class ControleiTelegramBot:
         self.lanc = ControleiLancamentoFacade()
         self.ben = ControleiBeneficioFacade()
         self.conta_f = ControleiContaFacade()
+        self.compra_f = ControleiCompraFacade()
 
     # ---------- entrada: mensagem de texto ----------
     def tratar_mensagem(self, chat_id: str, texto: str):
@@ -203,6 +338,22 @@ class ControleiTelegramBot:
             return
 
         id_usuario = int(usr['id_usuario'])
+
+        # resposta ao "➕ Outra…": a mensagem é o nome da categoria. Se vier
+        # número, a pessoa seguiu em frente (é um registro novo) → ignora.
+        try:
+            ctx = self.ctx.get(chat_id) or {}
+            pend = ctx.get('pendente')
+            if isinstance(pend, str):
+                pend = json.loads(pend)
+            if pend and pend.get('aguardando') == 'categoria':
+                self.ctx.set_pendente(chat_id, id_usuario, {})
+                if not re.search(r'\d', texto or ''):
+                    if self._categoria_digitada(chat_id, id_usuario, pend, texto):
+                        return
+        except Exception:
+            pass
+
         it = interpretar(texto)
 
         if it['intencao'] == 'ajuda':
@@ -237,7 +388,60 @@ class ControleiTelegramBot:
             return responder_callback(callback_id, "Chat não vinculado.")
         id_usuario = int(usr['id_usuario'])
 
-        # undo
+        # ---- etapa 1: botões do registro (levam o id; só agem no que é seu) ----
+        m = re.match(r'^(u|ec|oc|ek):([LC]):(\d+)$',
+                     data) or re.match(r'^(cr):()(\d+)$', data)
+        m2 = re.match(r'^(sc|sk):([LC]):(\d+):(\d+)$',
+                      data) or re.match(r'^(cc):()(\d+):(\d+)$', data)
+        if m or m2:
+            try:
+                if m:
+                    acao, tipo, id_ = m.group(1), m.group(2), int(m.group(3))
+                    if acao == 'u':
+                        return self._desfazer_registro(chat_id, message_id, callback_id, id_usuario, tipo, id_)
+                    responder_callback(callback_id)
+                    if acao == 'ec':
+                        ok = self._escolher_categoria(
+                            chat_id, message_id, id_usuario, tipo, id_)
+                    elif acao == 'oc':
+                        self.ctx.set_pendente(chat_id, id_usuario,
+                                              {'aguardando': 'categoria', 't': tipo, 'id': id_, 'mid': message_id})
+                        ok = enviar_telegram(
+                            chat_id, "Qual o nome da categoria? É só responder.")
+                    elif acao == 'ek' and tipo == 'L':
+                        ok = self._escolher_conta(
+                            chat_id, message_id, id_usuario, id_)
+                    elif acao == 'ek':
+                        ok = self._escolher_cartao(
+                            chat_id, message_id, id_usuario, 'sk:C', id_)
+                    else:  # cr
+                        ok = self._para_credito(
+                            chat_id, message_id, id_usuario, id_)
+                else:
+                    acao, tipo, id_, alvo = m2.group(1), m2.group(
+                        2), int(m2.group(3)), int(m2.group(4))
+                    responder_callback(callback_id)
+                    if acao == 'sc':
+                        ok = self._aplicar_categoria(
+                            chat_id, message_id, id_usuario, tipo, id_, alvo)
+                    elif acao == 'sk' and tipo == 'L':
+                        ok = self._aplicar_conta(
+                            chat_id, message_id, id_usuario, id_, alvo)
+                    elif acao == 'sk':
+                        ok = self._aplicar_cartao(
+                            chat_id, message_id, id_usuario, id_, alvo)
+                    else:  # cc
+                        ok = self._para_credito(
+                            chat_id, message_id, id_usuario, id_, alvo)
+                if ok is False:
+                    enviar_telegram(
+                        chat_id, "Esse registro já não existe ou não é seu.")
+            except Exception:
+                enviar_telegram(
+                    chat_id, "⚠️ Não consegui fazer essa alteração. Tente pelo app.")
+            return
+
+        # undo (mensagens antigas, antes da etapa 1)
         if data == 'undo':
             return self._desfazer(chat_id, message_id, callback_id)
 
@@ -425,7 +629,6 @@ class ControleiTelegramBot:
 
         id_conta = it.get('_id_conta')
         descricao = it.get('descricao') or ''
-        veio_do_historico = False
 
         if not id_conta:
             # 1) a pessoa disse o nome?
@@ -445,7 +648,6 @@ class ControleiTelegramBot:
             #    uma vez ("salário no nubank") — daí em diante vai pro Nubank.
             if not id_conta and descricao:
                 id_conta = self.ctx.destino_anterior(id_usuario, descricao)
-                veio_do_historico = id_conta is not None
             # 4) pergunta com botões (uma vez; aprende no próximo)
             if not id_conta:
                 try:
@@ -466,35 +668,296 @@ class ControleiTelegramBot:
         dt = it.get('data')
         dt = dt if isinstance(dt, date) else datetime.strptime(
             str(dt)[:10], '%Y-%m-%d').date()
+
+        # categoria automática: histórico → nome da categoria → palavra-chave
+        id_categoria = None
+        try:
+            hist = [h for h in self.ctx.historico(
+                id_usuario) if h.get('natureza') == natureza]
+            id_categoria = sugerir_categoria(
+                descricao, natureza, hist, self.ctx.categorias(id_usuario))
+        except Exception:
+            id_categoria = None  # sem sugestão não trava o registro
+
         id_lanc = self.lanc.criar_lancamento({
             'id_conta': id_conta,
             'natureza': natureza,
             'valor': float(it['valor']),
             'data': dt.isoformat(),
             'descricao': descricao or ('Despesa' if natureza == 'despesa' else 'Receita'),
-            'id_categoria': None,
+            'id_categoria': id_categoria,
             'origem': 'telegram',
         })
-        conta_nome = next((c['apelido']
-                          for c in contas if int(c['id_conta']) == id_conta), '')
         resumo = f"{_brl(it['valor'])} · {descricao or natureza.title()}"
-        tem_undo = self._guardar_ultimo(
-            chat_id, id_usuario, 'lancamento', id_lanc, resumo)
+        self._guardar_ultimo(chat_id, id_usuario,
+                             'lancamento', id_lanc, resumo)
 
-        sinal = '💸' if natureza == 'despesa' else '💰'
-        quando = 'hoje' if dt == date.today() else dt.strftime('%d/%m')
-        origem = " · <i>como da última vez</i>" if veio_do_historico else ""
-        texto = (f"{sinal} <b>{'Gasto' if natureza == 'despesa' else 'Receita'} {_brl(it['valor'])}</b> · "
-                 f"{descricao or natureza.title()}\n{quando} · {conta_nome}{origem}")
-        botoes = [[("↩ Desfazer", "undo")]]
-        if len(contas) > 1:
-            # troca de conta em 1 toque: desfaz este e reabre a escolha com
-            # os mesmos dados — a nova escolha vira o "último" e reensina
-            botoes[0].append(("↔ Mudar conta", "mudar")) if tem_undo else None
-        if message_id:
-            editar_mensagem(chat_id, message_id, texto)
-            return enviar_telegram(chat_id, "✅ Registrado.", botoes)
+        r = self.ctx.lancamento(int(id_lanc), id_usuario)
+        texto = self._texto_lancamento(id_usuario, r)
+        botoes = self._botoes_lancamento(id_usuario, r)
+        if message_id:  # veio da pergunta "em qual conta?": vira o registro
+            return editar_mensagem(chat_id, message_id, texto, botoes)
         return enviar_telegram(chat_id, texto, botoes)
+
+    # ================== etapa 1: mensagem do registro + edição no lugar ==================
+    @staticmethod
+    def _quando(d) -> str:
+        d = d if isinstance(d, date) else datetime.strptime(
+            str(d)[:10], '%Y-%m-%d').date()
+        return 'hoje' if d == date.today() else d.strftime('%d/%m')
+
+    @staticmethod
+    def _cap(s: str) -> str:
+        s = (s or '').strip()
+        return s[:1].upper() + s[1:]
+
+    def _texto_lancamento(self, id_usuario, r, nota: str = None) -> str:
+        """🛒 <b>Mercado</b> · <b>R$ 45,00</b>
+           Alimentação · Nubank (débito) · hoje
+           <i>Alimentação no mês: R$ 412,00 de R$ 500,00</i>   (ou a nota da edição)"""
+        desp = r['natureza'] == 'despesa'
+        cat = r.get('dsc_categoria')
+        desc = self._cap(r.get('descricao')) or (
+            'Despesa' if desp else 'Receita')
+        texto = (f"{emoji_categoria(cat, r['natureza'])} <b>{html.escape(desc)}</b> · "
+                 f"<b>{_brl(abs(float(r['valor'])))}</b>\n"
+                 f"{html.escape(cat or 'Sem categoria')} · {html.escape(r['apelido'])}"
+                 f"{' (débito)' if desp else ''} · {self._quando(r['data'])}")
+        if nota:
+            return texto + "\n" + nota
+        if desp and r.get('id_categoria'):
+            g = self.ctx.categoria_no_mes(id_usuario, int(r['id_categoria']))
+            if g:
+                teto = f" de {_brl(g['teto'])}" if g.get('teto') else ""
+                texto += f"\n<i>{html.escape(cat)} no mês: {_brl(g['gasto'])}{teto}</i>"
+        return texto
+
+    def _botoes_lancamento(self, id_usuario, r):
+        i = int(r['id_lancamento'])
+        cat = r.get('dsc_categoria')
+        linha1 = [
+            (f"🏷 {cat} ✎" if cat else "🏷 Escolher categoria", f"ec:L:{i}")]
+        if len(self._lista(self.conta_dao.get_conta(id_usuario=id_usuario))) > 1:
+            linha1.append((f"🏦 {r['apelido']} ✎", f"ek:L:{i}"))
+        linha2 = []
+        if r['natureza'] == 'despesa' and not r.get('id_transferencia') and self.ctx.cartoes_credito(id_usuario):
+            linha2.append(("💳 Foi no crédito", f"cr:{i}"))
+        linha2.append(("↩ Desfazer", f"u:L:{i}"))
+        return [linha1, linha2]
+
+    def _mes_fatura(self, competencia) -> str:
+        if not competencia:
+            return ''
+        m = int(str(competencia)[5:7])
+        return ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto',
+                'setembro', 'outubro', 'novembro', 'dezembro'][m - 1]
+
+    def _texto_compra(self, c, nota: str = None) -> str:
+        """💳 <b>Mercado</b> · <b>R$ 45,00</b>
+           Alimentação · crédito Nubank ••4821 · fatura de dezembro
+           <i>Fatura de dezembro: R$ 1.329,90</i>   (ou a nota da edição)"""
+        cat = c.get('dsc_categoria')
+        mes = self._mes_fatura(c.get('competencia'))
+        cartao = f"{c['cartao']}{(' ••' + str(c['ultimos4'])) if c.get('ultimos4') else ''}"
+        texto = (f"💳 <b>{html.escape(self._cap(c['dsc_compra']))}</b> · <b>{_brl(c['valor_total'])}</b>\n"
+                 f"{html.escape(cat or 'Sem categoria')} · crédito {html.escape(cartao)}"
+                 f"{(' · fatura de ' + mes) if mes else ''}")
+        if nota:
+            return texto + "\n" + nota
+        if mes:
+            texto += f"\n<i>Fatura de {mes}: {_brl(c['total_fatura'])}</i>"
+        return texto
+
+    def _botoes_compra(self, c):
+        i = int(c['id_compra'])
+        cat = c.get('dsc_categoria')
+        cartao = f"{c['cartao']}{(' ••' + str(c['ultimos4'])) if c.get('ultimos4') else ''}"
+        return [[(f"🏷 {cat} ✎" if cat else "🏷 Escolher categoria", f"ec:C:{i}"),
+                 (f"💳 {cartao} ✎", f"ek:C:{i}")],
+                [("↩ Desfazer", f"u:C:{i}")]]
+
+    def _redesenhar(self, chat_id, message_id, id_usuario, tipo, id_, nota=None):
+        """Edita a mensagem do registro no lugar, com os botões atualizados."""
+        if tipo == 'L':
+            r = self.ctx.lancamento(id_, id_usuario)
+            if r:
+                return editar_mensagem(chat_id, message_id,
+                                       self._texto_lancamento(
+                                           id_usuario, r, nota),
+                                       self._botoes_lancamento(id_usuario, r))
+        else:
+            c = self.ctx.compra(id_, id_usuario)
+            if c:
+                return editar_mensagem(chat_id, message_id, self._texto_compra(c, nota),
+                                       self._botoes_compra(c))
+
+    # ---------- categoria ----------
+    def _escolher_categoria(self, chat_id, message_id, id_usuario, tipo, id_):
+        reg = self.ctx.lancamento(
+            id_, id_usuario) if tipo == 'L' else self.ctx.compra(id_, id_usuario)
+        if not reg:
+            return False
+        natureza = reg.get('natureza', 'despesa')
+        hist = [h for h in self.ctx.historico(
+            id_usuario) if h.get('natureza') == natureza]
+        cats = ordenar_para_escolha(natureza, hist, self.ctx.categorias(id_usuario),
+                                    atual=reg.get('id_categoria'))
+        bts = [(f"{emoji_categoria(c['dsc_categoria'], natureza)} {c['dsc_categoria']}",
+                f"sc:{tipo}:{id_}:{int(c['id_categoria'])}") for c in cats]
+        linhas = [bts[k:k + 2] for k in range(0, len(bts), 2)]
+        linhas.append([("➕ Outra…", f"oc:{tipo}:{id_}")])
+        return editar_botoes(chat_id, message_id, linhas)
+
+    def _aplicar_categoria(self, chat_id, message_id, id_usuario, tipo, id_, id_cat: int):
+        if tipo == 'L':
+            r = self.ctx.lancamento(id_, id_usuario)
+            if not r:
+                return False
+            mesma = r.get('id_categoria') is not None and int(
+                r['id_categoria']) == id_cat
+            if not mesma:
+                # TODOS os campos atuais vão junto: o UPDATE grava descrição e
+                # categoria como recebe (mandar só um campo apagaria os outros)
+                self.lanc.atualizar_lancamento({
+                    'id_lancamento': id_, 'id_conta': r['id_conta'], 'id_categoria': id_cat,
+                    'id_cartao': r.get('id_cartao'), 'natureza': r['natureza'],
+                    'valor': abs(float(r['valor'])), 'data': str(r['data'])[:10],
+                    'descricao': r.get('descricao'),
+                })
+        else:
+            c = self.ctx.compra(id_, id_usuario)
+            if not c:
+                return False
+            mesma = c.get('id_categoria') is not None and int(
+                c['id_categoria']) == id_cat
+            if not mesma:
+                self.compra_f.atualizar_compra({'id_compra': id_, 'dsc_compra': c['dsc_compra'],
+                                                'id_categoria': id_cat})
+        nota = "✓ mantido" if mesma else "✓ categoria trocada"
+        return self._redesenhar(chat_id, message_id, id_usuario, tipo, id_, nota)
+
+    def _categoria_digitada(self, chat_id, id_usuario, pend, texto) -> bool:
+        """Resposta ao "➕ Outra…": usa a categoria com esse nome ou cria."""
+        nome = texto.strip()[:60]
+        tipo, id_, mid = pend['t'], int(pend['id']), int(pend['mid'])
+        reg = self.ctx.lancamento(
+            id_, id_usuario) if tipo == 'L' else self.ctx.compra(id_, id_usuario)
+        if not reg or not nome:
+            return False
+        natureza = reg.get('natureza', 'despesa')
+        cats = [c for c in self.ctx.categorias(
+            id_usuario) if c['tipo'] == natureza]
+        existente = next((c for c in cats if _sem_acento(
+            c['dsc_categoria']) == _sem_acento(nome)), None)
+        if existente:
+            id_cat = int(existente['id_categoria'])
+        else:
+            id_cat = int(self.ctx.criar_categoria(
+                id_usuario, self._cap(nome), natureza))
+            enviar_telegram(
+                chat_id, f"🏷 Categoria <b>{html.escape(self._cap(nome))}</b> criada.")
+        self._aplicar_categoria(chat_id, mid, id_usuario, tipo, id_, id_cat)
+        return True
+
+    # ---------- conta / cartão ----------
+    def _escolher_conta(self, chat_id, message_id, id_usuario, id_):
+        contas = self._lista(self.conta_dao.get_conta(id_usuario=id_usuario))
+        bts = [(c['apelido'], f"sk:L:{id_}:{int(c['id_conta'])}")
+               for c in contas[:8]]
+        return editar_botoes(chat_id, message_id, [bts[k:k + 2] for k in range(0, len(bts), 2)])
+
+    def _aplicar_conta(self, chat_id, message_id, id_usuario, id_, id_conta: int):
+        r = self.ctx.lancamento(id_, id_usuario)
+        contas = self._lista(self.conta_dao.get_conta(id_usuario=id_usuario))
+        conta = next((c for c in contas if int(
+            c['id_conta']) == id_conta), None)
+        if not r or not conta:
+            return False
+        if int(r['id_conta']) == id_conta:
+            return self._redesenhar(chat_id, message_id, id_usuario, 'L', id_, "✓ mantido")
+        self.lanc.atualizar_lancamento({
+            'id_lancamento': id_, 'id_conta': id_conta, 'id_categoria': r.get('id_categoria'),
+            'id_cartao': None,  # a etiqueta de cartão de débito era da conta antiga
+            'natureza': r['natureza'], 'valor': abs(float(r['valor'])),
+            'data': str(r['data'])[:10], 'descricao': r.get('descricao'),
+        })
+        # a próxima vez com essa descrição já vai pra essa conta (destino_anterior)
+        desc = (r.get('descricao') or '').strip()
+        nota = (f"✓ conta trocada — da próxima vez “{html.escape(desc.lower())}” já vai pro "
+                f"{html.escape(conta['apelido'])}") if desc else "✓ conta trocada"
+        return self._redesenhar(chat_id, message_id, id_usuario, 'L', id_, nota)
+
+    def _escolher_cartao(self, chat_id, message_id, id_usuario, prefixo, id_):
+        """prefixo 'cc' (lançamento → crédito) ou 'sk:C' (trocar cartão da compra)."""
+        bts = [(f"💳 {k['apelido']}{(' ••' + str(k['ultimos4'])) if k.get('ultimos4') else ''}",
+                f"{prefixo}:{id_}:{int(k['id_cartao'])}") for k in self.ctx.cartoes_credito(id_usuario)[:8]]
+        return editar_botoes(chat_id, message_id, [[b] for b in bts])
+
+    def _para_credito(self, chat_id, message_id, id_usuario, id_lanc, id_cartao=None):
+        """“Foi no crédito”: o gasto vira compra à vista no cartão (sai da
+        conta, entra na fatura). Com mais de um cartão possível, pergunta."""
+        r = self.ctx.lancamento(id_lanc, id_usuario)
+        if not r or r['natureza'] != 'despesa' or r.get('id_transferencia'):
+            return False
+        cartoes = self.ctx.cartoes_credito(id_usuario)
+        if id_cartao is None:
+            da_conta = [k for k in cartoes if int(
+                k['id_conta']) == int(r['id_conta'])]
+            opcoes = da_conta if len(da_conta) == 1 else cartoes
+            if len(opcoes) != 1:
+                return self._escolher_cartao(chat_id, message_id, id_usuario, 'cc', id_lanc)
+            id_cartao = int(opcoes[0]['id_cartao'])
+        if not any(int(k['id_cartao']) == int(id_cartao) for k in cartoes):
+            return False
+        # cria a compra ANTES de apagar o lançamento: se falhar, nada se perde
+        id_compra = self.compra_f.criar_compra({
+            'id_cartao': int(id_cartao), 'dsc_compra': r.get('descricao') or 'Compra',
+            'valor_total': abs(float(r['valor'])), 'num_parcelas': 1,
+            'data_compra': str(r['data'])[:10], 'id_categoria': r.get('id_categoria'),
+        })
+        try:
+            self.lanc.deletar_lancamento(int(id_lanc))
+        except Exception:
+            self.compra_f.deletar_compra(
+                int(id_compra))  # desfaz a compra criada
+            raise
+        c = self.ctx.compra(int(id_compra), id_usuario)
+        self._guardar_ultimo(chat_id, id_usuario, 'compra', int(id_compra),
+                             f"{_brl(c['valor_total'])} · {c['dsc_compra']}")
+        return editar_mensagem(chat_id, message_id, self._texto_compra(c), self._botoes_compra(c))
+
+    def _aplicar_cartao(self, chat_id, message_id, id_usuario, id_compra, id_cartao: int):
+        c = self.ctx.compra(id_compra, id_usuario)
+        if not c or not any(int(k['id_cartao']) == id_cartao for k in self.ctx.cartoes_credito(id_usuario)):
+            return False
+        if int(c['id_cartao']) == id_cartao:
+            return self._redesenhar(chat_id, message_id, id_usuario, 'C', id_compra, "✓ mantido")
+        # trocar o cartão regera as parcelas na fatura certa do novo cartão
+        self.compra_f.atualizar_compra({'id_compra': id_compra, 'id_cartao': id_cartao,
+                                        'dsc_compra': c['dsc_compra'],
+                                        'id_categoria': c.get('id_categoria')})
+        return self._redesenhar(chat_id, message_id, id_usuario, 'C', id_compra, "✓ cartão trocado")
+
+    # ---------- desfazer um registro específico ----------
+    def _desfazer_registro(self, chat_id, message_id, callback_id, id_usuario, tipo, id_):
+        if tipo == 'L':
+            r = self.ctx.lancamento(id_, id_usuario)
+            if not r:
+                return responder_callback(callback_id, "Esse registro já não existe.")
+            resumo = f"{self._cap(r.get('descricao')) or 'Registro'} · {_brl(abs(float(r['valor'])))}"
+            self.lanc.deletar_lancamento(id_)
+        else:
+            c = self.ctx.compra(id_, id_usuario)
+            if not c or c.get('cancelada'):
+                return responder_callback(callback_id, "Esse registro já não existe.")
+            resumo = f"{self._cap(c['dsc_compra'])} · {_brl(c['valor_total'])}"
+            # fatura aberta: sai; já paga: vira crédito
+            self.compra_f.cancelar_compra(id_)
+        ctx = self.ctx.get(chat_id) or {}
+        if ctx.get('ultimo_id') and int(ctx['ultimo_id']) == id_:
+            self.ctx.limpar_ultimo(chat_id)
+        responder_callback(callback_id, "Desfeito.")
+        return editar_mensagem(chat_id, message_id, f"<s>{html.escape(resumo)}</s>\n↩ desfeito")
 
     # ---------- registrar em BENEFÍCIO (gasto / recarga) ----------
     def _registrar_beneficio(self, chat_id, id_usuario, it: dict, message_id=None):
@@ -581,6 +1044,8 @@ class ControleiTelegramBot:
                 self.lanc.deletar_lancamento(int(id_))
             elif tipo == 'beneficio_mov':
                 self.ben.deletar_movimento(int(id_))
+            elif tipo == 'compra':
+                self.compra_f.cancelar_compra(int(id_))
             self.ctx.limpar_ultimo(chat_id)
             responder_callback(callback_id, "Desfeito.")
             editar_mensagem(chat_id, message_id,

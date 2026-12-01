@@ -82,24 +82,50 @@ def responder_callback(callback_id: str, texto: str = None) -> bool:
         return False
 
 
-def editar_mensagem(chat_id: str, message_id: int, texto: str) -> bool:
-    """Edita uma mensagem já enviada (remove os botões e atualiza o texto —
-    usado após Desfazer/escolha, pra não deixar botão 'vivo' de algo que
-    já aconteceu)."""
-    corpo = json.dumps({
-        "chat_id": str(chat_id),
-        "message_id": message_id,
-        "text": texto,
-        "parse_mode": "HTML",
-    }).encode("utf-8")
+def _teclado(botoes):
+    """[[(rotulo, callback_data), ...], ...] -> reply_markup do Telegram."""
+    return {"inline_keyboard": [
+        [{"text": rotulo, "callback_data": data} for rotulo, data in linha]
+        for linha in (botoes or [])
+    ]}
+
+
+def _post(metodo: str, payload: dict) -> bool:
     req = urllib.request.Request(
-        _url("editMessageText"), data=corpo, method="POST",
+        _url(metodo), data=json.dumps(payload).encode("utf-8"), method="POST",
         headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return 200 <= resp.status < 300
     except Exception:
         return False
+
+
+def editar_mensagem(chat_id: str, message_id: int, texto: str, botoes=None) -> bool:
+    """Edita uma mensagem já enviada.
+    botoes=None  -> os botões SOMEM (padrão: após Desfazer/escolha, pra não
+                    deixar botão 'vivo' de algo que já aconteceu);
+    botoes=[...] -> a mensagem fica com esses botões (edição no lugar)."""
+    payload = {
+        "chat_id": str(chat_id),
+        "message_id": message_id,
+        "text": texto,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if botoes:
+        payload["reply_markup"] = _teclado(botoes)
+    return _post("editMessageText", payload)
+
+
+def editar_botoes(chat_id: str, message_id: int, botoes) -> bool:
+    """Troca só os botões de uma mensagem (o texto fica igual) — usado pra
+    abrir uma escolha (ex.: lista de contas) no lugar dos botões."""
+    return _post("editMessageReplyMarkup", {
+        "chat_id": str(chat_id),
+        "message_id": message_id,
+        "reply_markup": _teclado(botoes),
+    })
 
 
 def montar_link_vinculo(token_vinculo: str) -> str:
