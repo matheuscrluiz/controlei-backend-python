@@ -290,29 +290,31 @@ class _ContextoDAO(base.DAOBase):
             ORDER BY ca.apelido
         """, {'u': id_usuario})
 
-    def categoria_no_mes(self, id_usuario: int, id_categoria: int):
-        """Quanto já foi gasto na categoria este mês (débito + crédito) e o
-        teto do orçamento, se houver."""
+    def categoria_no_mes(self, id_usuario: int, id_categoria: int, ref):
+        """Quanto foi gasto na categoria no MÊS DO REGISTRO (ref = data do
+        registro; débito + crédito) e o teto do orçamento daquele mês.
+        Antes usava o mês de HOJE: um gasto de 23/11 registrado em dezembro
+        mostrava o total de dezembro."""
         r = self._linhas("""
             SELECT
               COALESCE((SELECT SUM(ABS(l.valor)) FROM lancamento l
                         JOIN conta co ON co.id_conta = l.id_conta
                         WHERE co.id_usuario = %(u)s AND l.natureza = 'despesa'
                           AND l.status = 'efetivado' AND l.id_categoria = %(c)s
-                          AND date_trunc('month', l.data) = date_trunc('month', CURRENT_DATE)), 0)
+                          AND date_trunc('month', l.data) = date_trunc('month', %(ref)s::date)), 0)
             + COALESCE((SELECT SUM(cp.valor_total) FROM compra cp
                         JOIN cartao ca ON ca.id_cartao = cp.id_cartao
                         JOIN conta co ON co.id_conta = ca.id_conta
                         WHERE co.id_usuario = %(u)s AND cp.cancelada = false
                           AND cp.id_categoria = %(c)s
-                          AND date_trunc('month', cp.data_compra) = date_trunc('month', CURRENT_DATE)), 0)
+                          AND date_trunc('month', cp.data_compra) = date_trunc('month', %(ref)s::date)), 0)
               AS gasto,
               (SELECT o.valor_teto FROM orcamento o
                WHERE o.id_usuario = %(u)s AND o.id_categoria = %(c)s
                  AND (o.competencia IS NULL
-                      OR o.competencia = date_trunc('month', CURRENT_DATE)::date)
+                      OR o.competencia = date_trunc('month', %(ref)s::date)::date)
                ORDER BY o.competencia DESC NULLS LAST LIMIT 1) AS teto
-        """, {'u': id_usuario, 'c': id_categoria})
+        """, {'u': id_usuario, 'c': id_categoria, 'ref': str(ref)[:10]})
         return r[0] if r else None
 
 
@@ -726,10 +728,14 @@ class ControleiTelegramBot:
         if nota:
             return texto + "\n" + nota
         if desp and r.get('id_categoria'):
-            g = self.ctx.categoria_no_mes(id_usuario, int(r['id_categoria']))
+            g = self.ctx.categoria_no_mes(
+                id_usuario, int(r['id_categoria']), r['data'])
             if g:
                 teto = f" de {_brl(g['teto'])}" if g.get('teto') else ""
-                texto += f"\n<i>{html.escape(cat)} no mês: {_brl(g['gasto'])}{teto}</i>"
+                d = str(r['data'])[:7]
+                quando = 'no mês' if d == date.today().isoformat()[:7] else \
+                    f"em {self._mes_fatura(d + '-01')}"
+                texto += f"\n<i>{html.escape(cat)} {quando}: {_brl(g['gasto'])}{teto}</i>"
         return texto
 
     def _botoes_lancamento(self, id_usuario, r):
