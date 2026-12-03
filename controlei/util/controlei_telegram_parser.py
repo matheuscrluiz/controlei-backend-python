@@ -59,7 +59,7 @@ V_AJUDA = ('ajuda', 'help', '?', 'como usar', 'comandos')
 
 # valor: 45 | 45,50 | 45.50 | 1.234,56 | R$ 45 | 45 reais
 _VALOR_RE = re.compile(
-    r'(?:r\$\s*)?(?<![\d,.])(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[,.]\d{1,2})?)(?:\s*reais?)?(?![\d,.])')
+    r'(r\$\s*)?(?<![\d,./])(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[,.]\d{1,2})?)(\s*reais?)?(?![\d,./])')
 
 # datas relativas e explícitas
 _DIA_RE = re.compile(r'\bdia\s+(\d{1,2})\b')
@@ -74,10 +74,14 @@ _DESTINO_RE = re.compile(
 
 
 def _parse_valor(txt: str):
-    m = _VALOR_RE.search(txt)
-    if not m:
+    achados = list(_VALOR_RE.finditer(txt))
+    if not achados:
         return None, txt
-    bruto = m.group(1)
+    # vários números ("pizza 2 sabores 59,90"): vence o que tem cara de
+    # dinheiro — R$ na frente, "reais" depois ou centavos; senão o primeiro
+    m = next((a for a in achados if a.group(1) or a.group(
+        3) or ',' in a.group(2)), achados[0])
+    bruto = m.group(2)
     if ',' in bruto:
         num = float(bruto.replace('.', '').replace(',', '.'))
     elif bruto.count('.') == 1 and len(bruto.split('.')[1]) <= 2:
@@ -197,9 +201,13 @@ def interpretar(mensagem: str, hoje: date = None) -> dict:
     # verbos saem da descrição
     txt = _remover(txt, V_GASTO + V_RECEITA + V_RECARGA)
 
-    valor, txt = _parse_valor(txt)
     data, txt = _parse_data(txt, hoje)
     out['data'] = data
+    valor, txt = _parse_valor(txt)
+    # sobras de "no dia 25/11", "em 02/12": tiram a data, ficam as palavras
+    txt = re.sub(r'\b(?:(?:no|em|do|de)\s+)?dia\b', ' ', txt)
+    txt = re.sub(r'\b(?:no|na|em)\s+(?=(?:no|na|em|pelo|pela)\b|$)', ' ', txt)
+    txt = re.sub(r'\s+', ' ', txt).strip()
 
     # destino: "no nubank" etc. (fica por último na frase)
     destino = None
@@ -209,9 +217,10 @@ def interpretar(mensagem: str, hoje: date = None) -> dict:
         txt = txt[:m.start()].strip()
     # o nome do benefício também é destino
     if eh_beneficio:
-        for p in V_BENEFICIO:
-            if re.search(rf'\b{p}\b', txt):
-                destino = destino or p
+        # "vale refeicao" inteiro (na ordem do texto), não só "vale"
+        achadas = [w for w in txt.split() if w in V_BENEFICIO]
+        if achadas and not destino:
+            destino = ' '.join(achadas)
         txt = _remover(txt, V_BENEFICIO)
 
     descricao = re.sub(r'^[\s\-–:,.]+|[\s\-–:,.]+$', '', txt)
